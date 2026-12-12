@@ -45,6 +45,10 @@ export const CURRENCY_META: Record<
   },
 }
 
+// api.frankfurter.app now 301-redirects to api.frankfurter.dev without CORS headers,
+// which browsers reject. Use the current host directly (same v1 response shape).
+export const FRANKFURTER_LATEST_URL = 'https://api.frankfurter.dev/v1/latest?from=USD&to=MXN,EUR'
+
 const RATES_CACHE_KEY = 'mpvi_frankfurter_rates_v1'
 const CACHE_TTL_MS = 12 * 60 * 60 * 1000 // 12 hours
 
@@ -66,6 +70,31 @@ export function getCachedRates(): ExchangeRates | null {
   }
 }
 
+export function parseFrankfurterResponse(payload: unknown): ExchangeRates {
+  const json = (payload ?? {}) as {
+    date?: unknown
+    rates?: { MXN?: unknown; EUR?: unknown }
+  }
+  const mxn = json.rates?.MXN
+  const eur = json.rates?.EUR
+  const isPositive = (v: unknown): v is number =>
+    typeof v === 'number' && Number.isFinite(v) && v > 0
+  if (!isPositive(mxn) || !isPositive(eur)) {
+    throw new Error('Malformed Frankfurter response')
+  }
+
+  return {
+    base: 'USD',
+    rates: {
+      USD: 1,
+      MXN: mxn,
+      EUR: eur,
+    },
+    date: typeof json.date === 'string' ? json.date : new Date().toISOString().slice(0, 10),
+    source: 'frankfurter',
+  }
+}
+
 export async function fetchLiveExchangeRates(): Promise<ExchangeRates> {
   const cached = getCachedRates()
   if (cached) return cached
@@ -74,33 +103,13 @@ export async function fetchLiveExchangeRates(): Promise<ExchangeRates> {
   const timeoutId = window.setTimeout(() => controller.abort(), 4500)
 
   try {
-    const response = await fetch('https://api.frankfurter.app/latest?from=USD&to=MXN,EUR', {
+    const response = await fetch(FRANKFURTER_LATEST_URL, {
       signal: controller.signal,
     })
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}`)
     }
-    const json = (await response.json()) as {
-      date?: string
-      rates?: { MXN?: number; EUR?: number }
-    }
-    if (
-      typeof json.rates?.MXN !== 'number' ||
-      typeof json.rates?.EUR !== 'number'
-    ) {
-      throw new Error('Malformed Frankfurter response')
-    }
-
-    const live: ExchangeRates = {
-      base: 'USD',
-      rates: {
-        USD: 1,
-        MXN: json.rates.MXN,
-        EUR: json.rates.EUR,
-      },
-      date: json.date ?? new Date().toISOString().slice(0, 10),
-      source: 'frankfurter',
-    }
+    const live = parseFrankfurterResponse(await response.json())
 
     try {
       const payload: CachedRatesPayload = { fetchedAt: Date.now(), data: live }
